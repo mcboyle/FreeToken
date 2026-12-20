@@ -160,11 +160,21 @@ def _select_extend_tile(head_dim: int, block_d: int, smem_optin: int) -> tuple[i
         return (block_m + 2 * block_n) * block_d * 2 <= budget
 
     if head_dim <= 128:
-        return 128, 64
-    if head_dim <= 256:
         return (128, 64) if fits(128, 64) else (64, 32)
+    if head_dim <= 256:
+        if fits(128, 64):
+            return 128, 64
+        # 64 KiB opt-in parts (sm_75) need 96 KiB for (64, 32) at head_dim 256.
+        if 0 < smem_optin < 98304:
+            return 32, 16
+        return 64, 32
     if head_dim <= 384:
-        return (32, 64) if fits(32, 64) else (32, 32)
+        if fits(32, 64):
+            return 32, 64
+        # 64 KiB opt-in parts (sm_75) need 128 KiB for (32, 32) and 96 KiB for (32, 16) at head_dim 384.
+        if 0 < smem_optin < 98304:
+            return 16, 16
+        return 32, 32
     return (32, 64) if fits(32, 64) else (16, 16)
 
 
