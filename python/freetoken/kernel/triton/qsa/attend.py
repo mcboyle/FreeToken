@@ -8,10 +8,23 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-
+from freetoken.kernel.cuda.qsa_sm75_tc.dispatch import (
+    QSA_SM75_TC_ENV,
+    clamp_block_n_for_sm75,
+    cuda_device_capability,
+    qsa_sm75_tc_mode,
+    should_use_qsa_sm75_tc,
+    warn_once,
+)
 from freetoken.kernel.triton.attention import _use_gfx11_f16_reader
 from freetoken.kernel.triton.bf16_linear import pdl_enabled
-from freetoken.kernel.triton.kv_rows import _kv_tile_gfx11_f16, kv_row_scale, kv_scale_args, kv_tile, kv_tile_fp4
+from freetoken.kernel.triton.kv_rows import (
+    _kv_tile_gfx11_f16,
+    kv_row_scale,
+    kv_scale_args,
+    kv_tile,
+    kv_tile_fp4,
+)
 from freetoken.kvcache.format import NONE, KVFormat
 
 
@@ -380,6 +393,9 @@ def qsa_sparse_paged_attention(
     else:
         block_n, target_splits, partial_warps = 64, 1, 2
 
+    f16_kv = _use_gfx11_f16_reader(kv_format)
+    smem_stages = 1 if f16_kv else 2
+
     # These tiles were tuned for the GB300's 228KB LDS; AMD parts have less and it varies by arch
     # (e.g. 64KB/CU on RDNA gfx11/gfx12), so k+v staging can overflow. Query the device's actual
     # shared-memory limit rather than assuming a fixed size, and shrink the KV tile only when it
@@ -391,6 +407,22 @@ def qsa_sparse_paged_attention(
         _kv_bytes = q.element_size()
         while block_n > 16 and 2 * block_n * q.shape[2] * _kv_bytes + 2048 > _lds_budget:
             block_n //= 2
+    elif cuda_device_capability(q.device, torch_mod=torch) == (7, 5):
+        # sm_75 has 64 KiB opt-in SMEM per SM/block; clamp staged K+V tiles so Triton compiles.
+        _props = torch.cuda.get_device_properties(q.device)
+        _smem_budget = (
+            getattr(_props, "shared_memory_per_block_optin", 0)
+            or getattr(_props, "shared_memory_per_block", 64 * 1024)
+            or 64 * 1024
+        )
+        block_n = clamp_block_n_for_sm75(block_n, q.shape[2], q.element_size(), smem_stages, _smem_budget)
+        if qsa_sm75_tc_mode() == "1":
+            warn_once(
+                "sm75_tc_token_level",
+                f"{QSA_SM75_TC_ENV}=1: qsa_sparse_paged_attention uses token-level logical_indices "
+                "and stays on the sm_75 SMEM-clamped Triton kernel; use "
+                "qsa_block_sparse_paged_attention_sm75 for block-level Tensor Core prefill.",
+            )
 
     if kv_format.quantized:
         # wider tiles spill registers once the decode arms are in (sm_80 to sm_120)
@@ -416,7 +448,6 @@ def qsa_sparse_paged_attention(
             device=q.device,
         )
 
-    f16_kv = _use_gfx11_f16_reader(kv_format)
     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
     pdl = pdl_enabled()
     positions_arg = positions if positions is not None else token_to_req
@@ -466,7 +497,7 @@ def qsa_sparse_paged_attention(
         F16_KV=f16_kv,
         num_warps=partial_warps,
         # the pipeliner cannot predicate the gfx11 tile's asm pin
-        num_stages=1 if f16_kv else 2,
+        num_stages=smem_stages,
         **({"launch_pdl": True} if pdl else {}),
     )
     if num_splits == 1:
@@ -491,4 +522,9 @@ def qsa_sparse_paged_attention(
     return out
 
 
-__all__ = ["qsa_sparse_paged_attention"]
+__all__ = [
+    "QSA_SM75_TC_ENV",
+    "qsa_sm75_tc_mode",
+    "qsa_sparse_paged_attention",
+    "should_use_qsa_sm75_tc",
+]
