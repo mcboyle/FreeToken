@@ -1074,9 +1074,19 @@ def test_extend_triton_attention_with_sinks_matches_reference(use_split_inputs: 
         (256, 167936, (128, 64)),  # A100: hd256 fast tile fits
         (512, 167936, (16, 16)),  # A100: hd512 fast tile does not fit -> shrink (no smem overflow)
         # consumer opt-in smem (sm_89 ~99KB): shrink once head_dim >= 256
+        (128, 101376, (128, 64)),
         (256, 101376, (64, 32)),
+        (384, 101376, (32, 32)),
         (512, 101376, (16, 16)),
+        # Turing opt-in smem (sm_75 64KB): (128, 64) needs 96KB at hd=96/128, (64, 32) needs 96KB at hd=256, (32, 32) needs 128KB at hd=384
+        (64, 65536, (128, 64)),
+        (96, 65536, (64, 32)),
+        (128, 65536, (64, 32)),
+        (256, 65536, (32, 16)),
+        (384, 65536, (16, 16)),
+        (512, 65536, (16, 16)),
         # unknown budget -> conservative small tiles (prior consumer-safe behavior)
+        (128, 0, (64, 32)),
         (256, 0, (64, 32)),
         (512, 0, (16, 16)),
     ],
